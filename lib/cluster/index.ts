@@ -1030,17 +1030,21 @@ class Cluster<
    * @ignore
    */
   handleError(error: Error, ttl: { value?: any }, handlers) {
-    if (typeof ttl.value === "undefined") {
-      ttl.value = this.options.maxRedirections;
-    } else {
-      ttl.value -= 1;
-    }
-    if (ttl.value <= 0) {
-      handlers.maxRedirections(
-        new Error("Too many Cluster redirections. Last error: " + error)
-      );
-      return;
-    }
+    // Only the errors that lead to a retry spend the redirection budget.
+    const tooManyRedirections = () => {
+      if (typeof ttl.value === "undefined") {
+        ttl.value = this.options.maxRedirections;
+      } else {
+        ttl.value -= 1;
+      }
+      if (ttl.value <= 0) {
+        handlers.maxRedirections(
+          new Error("Too many Cluster redirections. Last error: " + error)
+        );
+        return true;
+      }
+      return false;
+    };
     const errv = error.message.split(" ");
     if (errv[0] === "MOVED") {
       const slot = Number(errv[1]);
@@ -1051,6 +1055,9 @@ class Cluster<
       // https://hackerone.com/reports/3761875
       if (!Number.isInteger(slot) || slot < 0 || slot >= 16384) {
         handlers.defaults();
+        return;
+      }
+      if (tooManyRedirections()) {
         return;
       }
       const timeout = this.options.retryDelayOnMoved;
@@ -1064,8 +1071,14 @@ class Cluster<
         handlers.moved(slot, errv[2]);
       }
     } else if (errv[0] === "ASK") {
+      if (tooManyRedirections()) {
+        return;
+      }
       handlers.ask(errv[1], errv[2]);
     } else if (errv[0] === "TRYAGAIN") {
+      if (tooManyRedirections()) {
+        return;
+      }
       this.delayQueue.push("tryagain", handlers.tryagain, {
         timeout: this.options.retryDelayOnTryAgain,
       });
@@ -1073,6 +1086,9 @@ class Cluster<
       errv[0] === "CLUSTERDOWN" &&
       this.options.retryDelayOnClusterDown > 0
     ) {
+      if (tooManyRedirections()) {
+        return;
+      }
       this.delayQueue.push("clusterdown", handlers.connectionClosed, {
         timeout: this.options.retryDelayOnClusterDown,
         callback: this.refreshSlotsCache.bind(this),
@@ -1082,6 +1098,9 @@ class Cluster<
       this.options.retryDelayOnFailover > 0 &&
       this.status === "ready"
     ) {
+      if (tooManyRedirections()) {
+        return;
+      }
       this.delayQueue.push("failover", handlers.connectionClosed, {
         timeout: this.options.retryDelayOnFailover,
         callback: this.refreshSlotsCache.bind(this),
